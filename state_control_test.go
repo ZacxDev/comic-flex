@@ -15,11 +15,9 @@ import (
 // is where GTK lives; internal/control's own tests need no display.
 
 func newControlTestViewer(interval uint, images ...string) *ImageViewer {
-	return &ImageViewer{
-		images: images,
-		mutex:  &sync.RWMutex{},
-		config: &Config{SlideInterval: interval},
-	}
+	iv := newViewerState(&Config{SlideInterval: interval}, nil)
+	iv.setImages(images)
+	return iv
 }
 
 func TestSetPausedStateIsAbsoluteNotAToggle(t *testing.T) {
@@ -202,6 +200,14 @@ func TestSnapshotIsOneConsistentRead(t *testing.T) {
 		paused:        true,
 		slideInterval: 37,
 		scanning:      true,
+		// Nothing is drawn yet, so there are no keys, but navigation already has
+		// somewhere to point.
+		target: []string{"b/2.jpg", "c/3.jpg"},
+		ahead: [][]string{
+			{"a/1.jpg", "b/2.jpg"}, {"c/3.jpg", "a/1.jpg"},
+			{"b/2.jpg", "c/3.jpg"}, {"a/1.jpg", "b/2.jpg"},
+		},
+		behind: [][]string{{"c/3.jpg", "a/1.jpg"}, {"a/1.jpg", "b/2.jpg"}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("snapshot = %+v, want %+v", got, want)
@@ -243,10 +249,12 @@ func TestSnapshotOfAnUnscannedGalleryIsNotAnEmptyOne(t *testing.T) {
 // snapshot() is invisible.
 func TestSnapshotNormalisesAnOutOfRangeIndex(t *testing.T) {
 	iv := &ImageViewer{
-		images:       []string{"a.jpg", "b.jpg", "c.jpg"},
-		currentIndex: 7, // out of range, and 7 % 3 == 1 rather than 0
-		mutex:        &sync.RWMutex{},
-		config:       &Config{SlideInterval: 30},
+		navState: navState{
+			images:       []string{"a.jpg", "b.jpg", "c.jpg"},
+			currentIndex: 7, // out of range, and 7 % 3 == 1 rather than 0
+		},
+		mutex:  &sync.RWMutex{},
+		config: &Config{SlideInterval: 30},
 	}
 
 	wantIdx, wantKey, ok := iv.currentKey()
@@ -340,6 +348,9 @@ func TestAdapterSnapshotMapsEveryField(t *testing.T) {
 		Index:         2,
 		Key:           "c/3.jpg",
 		Keys:          []string{"a/1.jpg"},
+		Target:        []string{"c/3.jpg"},
+		Ahead:         [][]string{{"a/1.jpg"}, {"b/2.jpg"}, {"c/3.jpg"}, {"a/1.jpg"}},
+		Behind:        [][]string{{"b/2.jpg"}, {"a/1.jpg"}},
 		ViewMode:      "portrait_single",
 		Paused:        true,
 		SlideInterval: 37,

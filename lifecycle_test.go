@@ -597,7 +597,7 @@ func (b *blockingStore) ListImages() ([]string, error) {
 // LoadImage really is reached — by whichever later test iterates that context
 // next. Returning an error makes updateSingleImage log and return before it
 // touches the (nil) window.
-func (b *blockingStore) LoadImage(key string) (*gdk.Pixbuf, error) {
+func (b *blockingStore) LoadImage(_ context.Context, key string) (*gdk.Pixbuf, error) {
 	return nil, fmt.Errorf("blockingStore does not serve images (%s)", key)
 }
 
@@ -824,7 +824,7 @@ func (s *instantStore) ListImages() ([]string, error) {
 	return out, nil
 }
 
-func (s *instantStore) LoadImage(key string) (*gdk.Pixbuf, error) {
+func (s *instantStore) LoadImage(_ context.Context, key string) (*gdk.Pixbuf, error) {
 	return nil, fmt.Errorf("instantStore serves no images (%s)", key)
 }
 
@@ -1014,7 +1014,7 @@ func TestAFailedListingReturnsItsScanSlot(t *testing.T) {
 type failingStore struct{}
 
 func (failingStore) ListImages() ([]string, error) { return nil, fmt.Errorf("MinIO is unreachable") }
-func (failingStore) LoadImage(key string) (*gdk.Pixbuf, error) {
+func (failingStore) LoadImage(_ context.Context, key string) (*gdk.Pixbuf, error) {
 	return nil, fmt.Errorf("MinIO is unreachable (%s)", key)
 }
 

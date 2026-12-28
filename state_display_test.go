@@ -872,7 +872,7 @@ func TestSecondsUntilNextIsZeroWithNoArmedTimer(t *testing.T) {
 func TestADeadlineWithoutAnArmedSourceCountsDownToNothing(t *testing.T) {
 	now := time.Now()
 	iv := &ImageViewer{
-		images:        []string{"a.jpg"},
+		navState:      navState{images: []string{"a.jpg"}},
 		mutex:         &sync.RWMutex{},
 		config:        &Config{SlideInterval: 45},
 		nextAdvanceAt: now.Add(30 * time.Second), // a deadline...

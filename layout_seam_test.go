@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -294,9 +295,10 @@ func (m *manualScheduler) depth() int {
 }
 
 // countingStore makes "did a render actually happen?" observable without a
-// display. updateSingleImage calls LoadImage BEFORE it touches iv.window or
-// iv.image, and returns as soon as it errors — so a viewer with a gallery and
-// this store runs the whole decision path and stops short of every widget.
+// display. The widget is only touched once a page has loaded, and this store never
+// loads one — so a viewer with a gallery and this store runs the whole decision
+// path and stops short of every widget. The load runs in the background: wait for
+// it with waitUntil, and use iv.pages.Waiting to see that none was asked for.
 type countingStore struct {
 	mu    sync.Mutex
 	loads int
@@ -306,7 +308,7 @@ func (c *countingStore) ListImages() ([]string, error) {
 	return nil, fmt.Errorf("countingStore does not list")
 }
 
-func (c *countingStore) LoadImage(key string) (*gdk.Pixbuf, error) {
+func (c *countingStore) LoadImage(_ context.Context, key string) (*gdk.Pixbuf, error) {
 	c.mu.Lock()
 	c.loads++
 	c.mu.Unlock()
@@ -347,9 +349,9 @@ func TestRelayoutConsultsTheBoxGuardBeforeRendering(t *testing.T) {
 		t.Fatal("the relayout was refused")
 	}
 	sched.runAll()
-	if got := store.count(); got != 0 {
-		t.Errorf("relayout rendered %d time(s) for an UNCHANGED box, want 0 — "+
-			"the box guard is not being consulted", got)
+	if iv.pages.Waiting() {
+		t.Error("relayout asked for a page for an UNCHANGED box — the box guard is not being " +
+			"consulted")
 	}
 
 	// Changed box: the render must HAPPEN. Positive control on the whole
@@ -359,6 +361,7 @@ func TestRelayoutConsultsTheBoxGuardBeforeRendering(t *testing.T) {
 		t.Fatal("the second relayout was refused")
 	}
 	sched.runAll()
+	waitUntil(t, "the relayout to load a page", func() bool { return store.count() > 0 })
 	if got := store.count(); got != 1 {
 		t.Errorf("relayout rendered %d time(s) for a CHANGED box, want 1 — "+
 			"this harness cannot observe a render at all, so the assertion above is vacuous", got)

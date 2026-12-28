@@ -272,7 +272,11 @@ func TestStateJSONShape(t *testing.T) {
 		// future middleware) ever derived it from Key or Index, no arithmetic on
 		// this fixture can produce "swamp-thing/…", so the mutant cannot pass by
 		// accident of a fixture whose fields are one apart.
-		Keys:             []string{"batman/issue-04/page-012.jpg", "swamp-thing/issue-21/page-003.jpg"},
+		Keys: []string{"batman/issue-04/page-012.jpg", "swamp-thing/issue-21/page-003.jpg"},
+		// Unrelated to Keys and to each other, for the same reason.
+		Target:           []string{"bone/p-01.jpg", "bone/p-02.jpg"},
+		Ahead:            [][]string{{"saga/p-31.jpg", "saga/p-32.jpg"}, {"hellboy/p-09.jpg"}},
+		Behind:           [][]string{{"maus/p-77.jpg", "maus/p-78.jpg"}},
 		ViewMode:         string(ViewLandscapeTwo),
 		Paused:           true,
 		SlideInterval:    37,
@@ -300,6 +304,12 @@ func TestStateJSONShape(t *testing.T) {
 			"batman/issue-04/page-012.jpg",
 			"swamp-thing/issue-21/page-003.jpg",
 		},
+		"target": []any{"bone/p-01.jpg", "bone/p-02.jpg"},
+		"ahead": []any{
+			[]any{"saga/p-31.jpg", "saga/p-32.jpg"},
+			[]any{"hellboy/p-09.jpg"},
+		},
+		"behind":             []any{[]any{"maus/p-77.jpg", "maus/p-78.jpg"}},
 		"view_mode":          "landscape_two",
 		"paused":             true,
 		"slide_interval":     float64(37),
@@ -417,6 +427,12 @@ func TestStateKeysIsNeverNullOnTheWire(t *testing.T) {
 	}
 	if strings.Contains(body, `"keys":null`) {
 		t.Fatalf("body %s serializes keys as null", body)
+	}
+	for _, want := range []string{`"target":[]`, `"ahead":[]`, `"behind":[]`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body %s does not contain %s — a client must be able to tell a Pi with no "+
+				"pages from one that predates the field", body, want)
+		}
 	}
 	// Both fields are ALWAYS present, so a consumer branches on value rather than
 	// on existence. A `,omitempty` on either would delete them from exactly this

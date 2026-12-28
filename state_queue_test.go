@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"strings"
@@ -498,8 +499,9 @@ func TestQueueAccessIsRaceFree(t *testing.T) {
 
 // recordingStore records the keys a render asked for and then fails, which is how
 // "what did the viewer try to display?" becomes observable with no X display.
-// updateSingleImage calls LoadImage before it touches any widget and returns as
-// soon as it errors.
+// No widget is touched until a page has loaded, and this store never loads one.
+// The page being turned to is always asked for FIRST; the pages either side of it
+// are preloaded after it.
 type recordingStore struct {
 	mu     sync.Mutex
 	loaded []string
@@ -509,7 +511,7 @@ func (r *recordingStore) ListImages() ([]string, error) {
 	return nil, fmt.Errorf("recordingStore does not list")
 }
 
-func (r *recordingStore) LoadImage(key string) (*gdk.Pixbuf, error) {
+func (r *recordingStore) LoadImage(_ context.Context, key string) (*gdk.Pixbuf, error) {
 	r.mu.Lock()
 	r.loaded = append(r.loaded, key)
 	r.mu.Unlock()
@@ -546,8 +548,9 @@ func TestAdapterSetQueueTurnsToTheFirstPlayableKeyImmediately(t *testing.T) {
 		t.Fatalf("SetQueue left the display selecting %q, want the first PLAYABLE queued key "+
 			"e/5.jpg", got)
 	}
-	if got := store.keys(); len(got) != 1 || got[0] != "e/5.jpg" {
-		t.Fatalf("the store was asked for %v, want exactly [e/5.jpg] — SetQueue moved the cursor "+
+	waitUntil(t, "SetQueue to load a page", func() bool { return len(store.keys()) > 0 })
+	if got := store.keys(); got[0] != "e/5.jpg" {
+		t.Fatalf("the store was asked for %v, want e/5.jpg first — SetQueue moved the cursor "+
 			"without rendering, so the screen still shows the previous comic until the slide "+
 			"timer fires (up to an hour later)", got)
 	}
@@ -1288,9 +1291,9 @@ func TestEndingAQueueLeavesNoCursorResidue(t *testing.T) {
 }
 
 // TestAdapterCancelQueueRendersOnlyWhenSomethingChanged pins the conditional
-// render. A cancel that rendered unconditionally would burn an S3 GET — up to
-// 30 s of held main loop — to put the same frame back, for the ordinary case of a
-// UI whose cancel button could not see the queue drain.
+// render. A cancel that rendered unconditionally would redraw, and possibly fetch
+// again, only to put the same frame back, for the ordinary case of a UI whose
+// cancel button could not see the queue drain.
 func TestAdapterCancelQueueRendersOnlyWhenSomethingChanged(t *testing.T) {
 	iv := queueTestViewer(t)
 	store := &recordingStore{}
@@ -1299,18 +1302,18 @@ func TestAdapterCancelQueueRendersOnlyWhenSomethingChanged(t *testing.T) {
 
 	// No queue running: nothing to do, and nothing to load.
 	g.CancelQueue()
-	if got := store.keys(); len(got) != 0 {
-		t.Fatalf("a cancel with no queue running asked the store for %v, want nothing — it is a "+
-			"no-op, and a render costs an S3 GET the operator gains nothing from", got)
+	if iv.pages.Waiting() {
+		t.Fatal("a cancel with no queue running asked for a page, want nothing — it is a " +
+			"no-op, and a render can cost an S3 GET the operator gains nothing from")
 	}
 
 	// A queue running: the restore has to reach the screen.
 	iv.setQueue([]string{"e/5.jpg"})
 	iv.advance(1)
-	store.loaded = nil
 	g.CancelQueue()
-	if got := store.keys(); len(got) != 1 || got[0] != "c/3.jpg" {
-		t.Fatalf("a cancel mid-queue asked the store for %v, want exactly [c/3.jpg] — the "+
+	waitUntil(t, "the cancel to load a page", func() bool { return len(store.keys()) > 0 })
+	if got := store.keys(); got[0] != "c/3.jpg" {
+		t.Fatalf("a cancel mid-queue asked the store for %v, want c/3.jpg first — the "+
 			"restored page must actually be rendered, or the display keeps showing the "+
 			"cancelled collection until the slide timer fires", got)
 	}

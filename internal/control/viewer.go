@@ -145,6 +145,27 @@ func ParseViewMode(s string) (ViewMode, bool) {
 //	ViewMode and then indexes Keys to match it will be wrong in exactly that case.
 //	It is never null on the wire — see MarshalJSON.
 //
+// Target, Ahead, Behind — where navigation points, and what is either side of it.
+//
+//	Target is the page the display is showing or is about to show. It moves as
+//	soon as a page turn is applied, BEFORE the images load, and Keys catches up
+//	when they are drawn. A page whose image cannot be loaded never reaches Keys,
+//	so the two can stay different until the next turn.
+//
+//	Ahead is the pages that 1, 2, … further Next calls would show, nearest first,
+//	at most 4. Behind is the same for Prev, at most 2. Each page is one key, or
+//	two in landscape_two, left to right. They come from the same turn rule Next
+//	and Prev use, so they wrap round the gallery, follow a running play queue and
+//	carry on into the gallery where it ends. A Prev at the front of a queue stays
+//	where it is, so there Behind repeats the target page.
+//
+//	They are a prediction from this instant: a rescan, a new queue or a view-mode
+//	change replaces them. A client may use them to prefetch, never as a record of
+//	what was shown.
+//
+//	All three are [] when there are no images. A Pi that predates them omits them,
+//	so absent and empty mean different things.
+//
 // SecondsUntilNext — whole seconds until the next AUTOMATIC advance.
 //
 //	0 when paused (no countdown is running), and 0 when no slide timer is armed.
@@ -206,6 +227,9 @@ type Snapshot struct {
 	Index            int        `json:"index"`
 	Key              string     `json:"key"`
 	Keys             []string   `json:"keys"`
+	Target           []string   `json:"target"`
+	Ahead            [][]string `json:"ahead"`
+	Behind           [][]string `json:"behind"`
 	ViewMode         string     `json:"view_mode"`
 	Paused           bool       `json:"paused"`
 	SlideInterval    int        `json:"slide_interval"`
@@ -302,10 +326,11 @@ type QueueState struct {
 	Skipped int `json:"skipped"`
 }
 
-// MarshalJSON renders a Snapshot with Keys guaranteed to be an ARRAY.
+// MarshalJSON renders a Snapshot with Keys, Target, Ahead and Behind guaranteed
+// to be ARRAYS.
 //
 // 🔴 It exists for one reason: a nil []string marshals to `null`, and the
-// contract is that both new fields are ALWAYS PRESENT with a value a consumer
+// contract is that these fields are ALWAYS PRESENT with a value a consumer
 // can branch on. `keys: null` forces every client to write
 // `(s.keys || []).length`, and the one that forgets crashes on the empty-gallery
 // state — which is the state the Pi is in at every boot.
@@ -320,6 +345,15 @@ func (s Snapshot) MarshalJSON() ([]byte, error) {
 	a := alias(s)
 	if a.Keys == nil {
 		a.Keys = []string{}
+	}
+	if a.Target == nil {
+		a.Target = []string{}
+	}
+	if a.Ahead == nil {
+		a.Ahead = [][]string{}
+	}
+	if a.Behind == nil {
+		a.Behind = [][]string{}
 	}
 	return json.Marshal(a)
 }
@@ -352,8 +386,8 @@ type Viewer interface {
 	Resolve(key string) (index int, ok bool)
 
 	// Enqueue schedules fn to run once on the GTK main loop and returns
-	// immediately. It must not block on fn: updateSingleImage can sit on an S3
-	// GET for 30s and setViewMode shells out to two blocking xrandr calls.
+	// immediately. It must not block on fn: setViewMode shells out to two blocking
+	// xrandr calls, and fn waits behind everything queued before it.
 	//
 	// It reports false when the main loop already has as much outstanding work
 	// as it is allowed, in which case fn is NOT scheduled and the handler
@@ -363,6 +397,10 @@ type Viewer interface {
 	Enqueue(fn func()) (scheduled bool)
 
 	// Next advances by one page turn (two images in the two-up view).
+	//
+	// It must move the selection before it returns and must not wait for the
+	// images, so that a held key moves Snapshot.Target once per press and only the
+	// page it stops on has to be drawn.
 	Next()
 	// Prev retreats by one page turn.
 	Prev()

@@ -124,6 +124,9 @@ func (g gtkViewer) Snapshot() control.Snapshot {
 		// bug this field exists to remove, and doing it in the adapter would be
 		// the same bug wearing a server.
 		Keys:             s.keys,
+		Target:           s.target,
+		Ahead:            s.ahead,
+		Behind:           s.behind,
 		ViewMode:         string(toControlViewMode(s.viewMode)),
 		Paused:           s.paused,
 		SlideInterval:    int(s.slideInterval),
@@ -223,7 +226,7 @@ func (g gtkViewer) SetQueue(keys []string) {
 //
 // 🔴 THE RENDER IS CONDITIONAL, and that is the no-op contract rather than an
 // optimisation. cancelQueue reports false when no queue was running, and a cancel
-// that rendered anyway would burn an S3 GET — up to 30 s of held main loop — to
+// that rendered anyway would redraw, and possibly fetch again, only to
 // put the same frame back on the glass, for a request that arrived after the
 // queue had already drained. That is the ordinary case for a UI whose cancel
 // button cannot see the drain: it must cost nothing.
@@ -314,8 +317,8 @@ func (g gtkViewer) SetInterval(seconds int) {
 	// 🔴 `<= 0`, not `< 0`, and the zero is the whole point — the belt was
 	// narrower than the hazard its own neighbour names. countdownFrom's comment
 	// in state.go says plainly which way the damage runs if a 0 ever arrives:
-	// "glib.TimeoutAdd(0, …) in startSlideshow spinning the main loop through S3
-	// GETs is the real one". Before the re-arm, a 0 that got past here sat in
+	// "glib.TimeoutAdd(0, …) in startSlideshow turning pages as fast as they load
+	// is the real one". Before the re-arm, a 0 that got past here sat in
 	// config until the next tick; now it is armed IMMEDIATELY, as a zero-delay
 	// timeout that re-arms itself from its own callback — a wedged Pi, not a slow
 	// one. POST /api/interval bounds to 1..3600 so this is unreachable from the
