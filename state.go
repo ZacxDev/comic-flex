@@ -28,6 +28,13 @@ import (
 // readers, so a second RLock taken while the first is still held blocks forever
 // the moment any writer is waiting between them.
 
+// How many pages GET /api/state reports either side of the target. Part of the
+// API contract; see control.Snapshot.
+const (
+	reportedAhead  = 4
+	reportedBehind = 2
+)
+
 // wrapIndex returns the index reached by moving delta positions from current in
 // a ring of n elements, for any n and any delta.
 //
@@ -46,27 +53,81 @@ func wrapIndex(current, delta, n int) int {
 	return i
 }
 
+// pageLocked returns the keys of the selected page, left to right: one in a
+// single view, two in the two-up view, one there when both halves are the same
+// position. nil when there is nothing to show. The caller must hold the lock or
+// own nv.
+func (nv *navState) pageLocked(mode ViewMode) []string {
+	if mode == ViewLandscapeTwo {
+		l, left, r, right, ok := nv.pairKeysLocked()
+		if !ok {
+			return nil
+		}
+		return displayedPair(l, left, r, right)
+	}
+	_, key, ok := nv.currentKeyLocked()
+	if !ok {
+		return nil
+	}
+	return []string{key}
+}
+
+// turns returns the pages that up to limit successive page turns of delta would
+// show, in order.
+//
+// 🔴 The value receiver is the mechanism: nv is a copy, so the real turn rule can
+// run on it — queue consumption, skips, the drain back to the gallery — and
+// nothing the viewer holds moves. Do not write a read-only version of that rule.
+func (nv navState) turns(mode ViewMode, delta, limit int) [][]string {
+	var pages [][]string
+	for len(pages) < limit && nv.stepLocked(delta) {
+		pages = append(pages, nv.pageLocked(mode))
+	}
+	return pages
+}
+
+// lookAround returns the selected page, the next pages and the previous pages.
+func (nv navState) lookAround(mode ViewMode, ahead, behind int) (target []string, next, prev [][]string) {
+	step := pageStep(mode)
+	return nv.pageLocked(mode), nv.turns(mode, step, ahead), nv.turns(mode, -step, behind)
+}
+
+// navigation returns a copy of the navigation state and the view mode it is
+// being shown in, read together.
+func (iv *ImageViewer) navigation() (navState, ViewMode) {
+	iv.mutex.RLock()
+	defer iv.mutex.RUnlock()
+	return iv.navState, iv.viewMode
+}
+
 // setImages replaces the gallery and clamps currentIndex back into range.
 //
 // A rescan can return fewer images than the previous one — objects get deleted
 // from the bucket, and a shuffled rescan reorders everything anyway. Without
 // the clamp the next read of images[currentIndex] is an out-of-range panic.
 func (iv *ImageViewer) setImages(images []string) {
+	keyIndex := make(map[string]int, len(images))
+	for i, key := range images {
+		if _, dup := keyIndex[key]; !dup {
+			keyIndex[key] = i
+		}
+	}
 	iv.mutex.Lock()
 	defer iv.mutex.Unlock()
 	iv.images = images
+	iv.keyIndex = keyIndex
 	iv.clampIndexLocked()
 }
 
 // clampIndexLocked forces currentIndex into [0, len(images)). The caller must
 // already hold the write lock.
-func (iv *ImageViewer) clampIndexLocked() {
-	if len(iv.images) == 0 || iv.currentIndex < 0 {
-		iv.currentIndex = 0
+func (nv *navState) clampIndexLocked() {
+	if len(nv.images) == 0 || nv.currentIndex < 0 {
+		nv.currentIndex = 0
 		return
 	}
-	if iv.currentIndex >= len(iv.images) {
-		iv.currentIndex = len(iv.images) - 1
+	if nv.currentIndex >= len(nv.images) {
+		nv.currentIndex = len(nv.images) - 1
 	}
 }
 
@@ -95,21 +156,27 @@ func (iv *ImageViewer) imageCount() int {
 func (iv *ImageViewer) advance(delta int) bool {
 	iv.mutex.Lock()
 	defer iv.mutex.Unlock()
+	return iv.stepLocked(delta)
+}
 
-	if len(iv.queue) > 0 {
-		if iv.advanceQueueLocked(delta) {
+// stepLocked is advance's body: the whole page-turn rule, on a navState and
+// nothing else. The caller must hold the write lock, or own nv outright because
+// it is a copy — which is how turns looks ahead without moving anything.
+func (nv *navState) stepLocked(delta int) bool {
+	if len(nv.queue) > 0 {
+		if nv.advanceQueueLocked(delta) {
 			return true
 		}
 		// Drained. Fall through to the gallery from the interrupted position.
-		iv.currentIndex = iv.queueResumeIndexLocked()
-		iv.endQueueLocked()
+		nv.currentIndex = nv.queueResumeIndexLocked()
+		nv.endQueueLocked()
 	}
 
-	if len(iv.images) == 0 {
-		iv.currentIndex = 0
+	if len(nv.images) == 0 {
+		nv.currentIndex = 0
 		return false
 	}
-	iv.currentIndex = wrapIndex(iv.currentIndex, delta, len(iv.images))
+	nv.currentIndex = wrapIndex(nv.currentIndex, delta, len(nv.images))
 	return true
 }
 
@@ -120,18 +187,23 @@ func (iv *ImageViewer) advance(delta int) bool {
 func (iv *ImageViewer) currentKey() (idx int, key string, ok bool) {
 	iv.mutex.RLock()
 	defer iv.mutex.RUnlock()
-	if len(iv.images) == 0 {
+	return iv.currentKeyLocked()
+}
+
+// currentKeyLocked is currentKey's body. The caller must hold the lock or own nv.
+func (nv *navState) currentKeyLocked() (idx int, key string, ok bool) {
+	if len(nv.images) == 0 {
 		return 0, "", false
 	}
 	// Normalise locally rather than writing currentIndex back: this runs under
 	// the READ lock, so mutating shared state here would be a data race.
-	i := wrapIndex(iv.currentIndex, 0, len(iv.images))
+	i := wrapIndex(nv.currentIndex, 0, len(nv.images))
 	// While a queue is running the selection is the QUEUED PAGE, re-resolved by
 	// key. See queueLeftLocked.
-	if idx, ok := iv.queueLeftLocked(); ok {
+	if idx, ok := nv.queueLeftLocked(); ok {
 		i = idx
 	}
-	return i, iv.images[i], true
+	return i, nv.images[i], true
 }
 
 // pairKeys returns the two object keys shown side by side in the two-up view.
@@ -141,12 +213,17 @@ func (iv *ImageViewer) currentKey() (idx int, key string, ok bool) {
 func (iv *ImageViewer) pairKeys() (leftIdx int, left string, rightIdx int, right string, ok bool) {
 	iv.mutex.RLock()
 	defer iv.mutex.RUnlock()
-	n := len(iv.images)
+	return iv.pairKeysLocked()
+}
+
+// pairKeysLocked is pairKeys' body. The caller must hold the lock or own nv.
+func (nv *navState) pairKeysLocked() (leftIdx int, left string, rightIdx int, right string, ok bool) {
+	n := len(nv.images)
 	if n == 0 {
 		return 0, "", 0, "", false
 	}
 	// Normalise locally, not by writing back: this runs under the READ lock.
-	l := wrapIndex(iv.currentIndex, 0, n)
+	l := wrapIndex(nv.currentIndex, 0, n)
 
 	// 🔴 WHILE A QUEUE IS RUNNING **BOTH** HALVES COME FROM THE QUEUE, NOT FROM
 	// THE GALLERY, and each is resolved BY KEY. Taking images[l+1] for the right
@@ -168,7 +245,7 @@ func (iv *ImageViewer) pairKeys() (leftIdx int, left string, rightIdx int, right
 	// same moment the cursor moves. It is NOT recomputed here: this is a read
 	// path, and a right half derived independently of the one the advance planned
 	// is two answers to one question — the shape Snapshot.Keys exists to remove.
-	if idx, ok := iv.queueLeftLocked(); ok {
+	if idx, ok := nv.queueLeftLocked(); ok {
 		l = idx
 	}
 	r := wrapIndex(l, 1, n)
@@ -186,13 +263,13 @@ func (iv *ImageViewer) pairKeys() (leftIdx int, left string, rightIdx int, right
 	// assigns and the initialiser is never read. Only a VANISHED tail exercises
 	// it, and deleting this line survived a green 461-test suite until
 	// TestATwoUpTailThatLeftTheGalleryCollapsesRatherThanShowingANeighbour existed.
-	if len(iv.queue) > 0 && iv.queueTailIndex >= 0 && iv.queueTailIndex < len(iv.queue) {
+	if len(nv.queue) > 0 && nv.queueTailIndex >= 0 && nv.queueTailIndex < len(nv.queue) {
 		r = l
-		if idx, found := iv.indexOfKeyLocked(iv.queue[iv.queueTailIndex]); found {
+		if idx, found := nv.indexOfKeyLocked(nv.queue[nv.queueTailIndex]); found {
 			r = idx
 		}
 	}
-	return l, iv.images[l], r, iv.images[r], true
+	return l, nv.images[l], r, nv.images[r], true
 }
 
 // onScanComplete runs update when a freshly scanned gallery should be shown
@@ -275,9 +352,10 @@ func (iv *ImageViewer) togglePaused() bool {
 // exposes only Destroy/IsDestroyed/Ref/Unref — g_source_get_ready_time is not
 // wrapped. So this is the same INSTANT and the same DURATION as the GLib
 // timeout, measured on Go's monotonic clock instead of GLib's. The one way they
-// diverge is a main loop that fires late — an image load holding it for up to
-// 30 s — and that shows up as the countdown sitting at 0, which is the honest
-// answer while an advance is overdue.
+// diverge is a main loop that fires late, and that shows up as the countdown
+// sitting at 0, which is the honest answer while an advance is overdue. It also
+// sits at 0 while the page a tick turned to is still loading, for up to 30 s:
+// the next timer is armed when that render is over. See startSlideshow.
 func (iv *ImageViewer) swapTimeout(next glib.SourceHandle, firesAt time.Time) (previous glib.SourceHandle) {
 	iv.mutex.Lock()
 	defer iv.mutex.Unlock()
@@ -491,7 +569,7 @@ func (iv *ImageViewer) scanCount() int {
 // maxQueuedMutations caps how many control-API MUTATION closures may be
 // outstanding on the GTK main loop at once.
 //
-// The loop drains at up to 30 s per image, an authenticated caller can POST as
+// A view-mode switch blocks the loop in xrandr, an authenticated caller can POST as
 // fast as the Pi accepts connections, and every scheduled closure holds a gotk3
 // callback-registry entry until it runs. Unbounded, a client that merely retries
 // grows both without limit. 64 is far more page turns than any operator queues
@@ -511,12 +589,12 @@ func (iv *ImageViewer) scanCount() int {
 // `s.enqueue(` in internal/control/control.go rather than trusting the braces
 // above — the enumeration is a copy, and the copy is what goes stale.
 //
-// It does NOT bound every closure on the main loop. Three others exist and are
+// It does NOT bound every closure on the main loop. Four others exist and are
 // bounded elsewhere — count the bullets rather than trusting this number, which
 // has been wrong once already:
 //
 //   - scanImagesAsyncVia schedules its completion callback (the one that reaches
-//     updateSingleImage and a 30 s S3 GET) DIRECTLY, outside this accounting. It
+//     updateSingleImage) DIRECTLY, outside this accounting. It
 //     is bounded by maxConcurrentScans, and that is true only because the scan
 //     slot is released INSIDE that closure rather than by the goroutine that
 //     scheduled it. Round 2 released it in the goroutine's defer and asserted the
@@ -525,10 +603,12 @@ func (iv *ImageViewer) scanCount() int {
 //   - scheduleRelayout schedules the post-geometry-change re-render, bounded to
 //     ONE outstanding closure by beginRelayout below. It is not control-
 //     originated at all — a configure-event from the window manager is what
-//     drives it — but it reaches the same main loop and can block for the same
-//     30 s, so it is counted here.
+//     drives it — but it reaches the same main loop, so it is counted here.
+//   - iv.pages posts the delivery of a loaded page. internal/lookahead keeps at
+//     most ONE outstanding: it hands over whatever is wanted when it runs, so a
+//     second would have nothing to add.
 //
-// So the invariant is: at most maxQueuedMutations + maxConcurrentScans + 1 + 1
+// So the invariant is: at most maxQueuedMutations + maxConcurrentScans + 1 + 1 + 1
 // closures outstanding on the main loop — and it holds only while every
 // scheduled closure RELEASES THE SLOT THAT ADMITTED IT, from inside itself.
 // Anything new that schedules onto the main loop without going through
@@ -606,13 +686,13 @@ func (iv *ImageViewer) layoutBoxChanged(b layout.Box) bool {
 // 🔴 ONE, not maxQueuedMutations. A rotation emits a burst of configure events —
 // the screen resize, the window manager's reconfigure, and the window's own
 // resize as the new pixbuf lands — and every one of them would otherwise queue
-// a closure that can block for 30 s in an S3 GET. Coalescing them is the whole
-// point: they all ask the same question, and the closure reads the geometry
+// a closure. Coalescing them is the whole point: they all ask the same question, and the closure reads the geometry
 // itself when it runs, so the one that runs is the one with the current answer.
 //
 // Like maxConcurrentScans and unlike a naive bound, the slot is released from
-// INSIDE the scheduled closure (scheduleRelayout in main.go), so it covers the
-// render and not merely the scheduling of it.
+// INSIDE the scheduled closure (scheduleRelayout in main.go), so it is held until
+// the geometry has been read and the render asked for. The image load that render
+// may need runs afterwards, on its own; iv.pages bounds that.
 func (iv *ImageViewer) beginRelayout() bool {
 	iv.mutex.Lock()
 	defer iv.mutex.Unlock()
@@ -712,7 +792,7 @@ func displayedPair(leftIdx int, left string, rightIdx int, right string) []strin
 // regression coverage for a bug that has happened, and must not be counted as
 // any. Note also which way the damage would run if a 0 ever did arrive: the
 // countdown reading 0 is the harmless part, and glib.TimeoutAdd(0, …) in
-// startSlideshow spinning the main loop through S3 GETs is the real one.
+// startSlideshow turning pages as fast as they load is the real one.
 func countdownFrom(remaining time.Duration, interval uint) int {
 	if remaining <= 0 {
 		return 0
@@ -1004,26 +1084,26 @@ func (iv *ImageViewer) setQueue(keys []string) {
 // queueResumeIndexLocked is where the gallery resumes when the queue drains: the
 // PAGE the queue interrupted, re-resolved by key, falling back to the recorded
 // position when that page has left the gallery. The caller must hold the lock.
-func (iv *ImageViewer) queueResumeIndexLocked() int {
-	if iv.queueReturnKey != "" {
-		if idx, ok := iv.indexOfKeyLocked(iv.queueReturnKey); ok {
+func (nv *navState) queueResumeIndexLocked() int {
+	if nv.queueReturnKey != "" {
+		if idx, ok := nv.indexOfKeyLocked(nv.queueReturnKey); ok {
 			return idx
 		}
 	}
-	return iv.queueReturnIndex
+	return nv.queueReturnIndex
 }
 
 // endQueueLocked clears the running queue, keeping the skip count. The caller
 // must already hold the write lock.
 //
 // 🔴 queueSkipped is deliberately NOT cleared. See setQueue.
-func (iv *ImageViewer) endQueueLocked() {
-	iv.queue = nil
-	iv.queueIndex = -1
-	iv.queueTailIndex = -1
-	iv.queueScanned = 0
-	iv.queueReturnIndex = 0
-	iv.queueReturnKey = ""
+func (nv *navState) endQueueLocked() {
+	nv.queue = nil
+	nv.queueIndex = -1
+	nv.queueTailIndex = -1
+	nv.queueScanned = 0
+	nv.queueReturnIndex = 0
+	nv.queueReturnKey = ""
 	// queueSeq is NOT reset either: it identifies the queue queueSkipped came
 	// from, so a client can attribute a count that outlives its queue.
 }
@@ -1053,7 +1133,7 @@ func (iv *ImageViewer) endQueueLocked() {
 // falling out of the front of a queue into the shuffle would be a page turn to a
 // comic the operator was not reading. The queue is left over the ONE way it is
 // documented to end: forward exhaustion, or an explicit POST /api/goto.
-func (iv *ImageViewer) advanceQueueLocked(delta int) bool {
+func (nv *navState) advanceQueueLocked(delta int) bool {
 	// |delta| is the PAGE SIZE the caller turns by — 1 in either single view, 2
 	// in the two-up view, because every caller passes ±stepSize(). The queue
 	// consumes that many entries per turn, and it must: consuming ONE while the
@@ -1071,17 +1151,17 @@ func (iv *ImageViewer) advanceQueueLocked(delta int) bool {
 		// From the last entry that was ON THE SCREEN, not from the cursor. In the
 		// two-up view they differ by one, and starting from the cursor would show
 		// the right-hand page again as the next left-hand page.
-		cursor, ok := iv.scanQueueForwardLocked(iv.queueTailIndex + 1)
+		cursor, ok := nv.scanQueueForwardLocked(nv.queueTailIndex + 1)
 		if !ok {
 			return false
 		}
-		return iv.landQueueLocked(cursor, step)
+		return nv.landQueueLocked(cursor, step)
 	}
 
-	at := iv.queueIndex
+	at := nv.queueIndex
 	moved := false
 	for n := 0; n < step; n++ {
-		prev, ok := iv.scanQueueBackwardLocked(at - 1)
+		prev, ok := nv.scanQueueBackwardLocked(at - 1)
 		if !ok {
 			break
 		}
@@ -1095,17 +1175,12 @@ func (iv *ImageViewer) advanceQueueLocked(delta int) bool {
 		// takes over.
 		//
 		// ⚠ A HOLD REPORTS true, SO THE CALLER RE-RENDERS. gtkViewer.Prev calls
-		// updateImage() on true, which re-fetches the image already on the screen
-		// — one S3 GET for no visible change. That is a KNOWN, DELIBERATE cost,
-		// not an oversight: it is the same shape a one-image gallery already has
-		// (advance wraps to the same index and re-renders), the alternative is a
-		// third return value threaded through advance for a case an operator
-		// reaches by pressing prev at the front of a collection, and the honest
-		// answer to "is there something to show?" here is yes. If the re-fetch
-		// ever matters, the fix is a no-op check in updateImage against
-		// displayedKeys, which would cover the one-image gallery too — not a
-		// special case here.
-		if iv.queueIndex < 0 {
+		// updateImage() on true, which sets the page already on the screen again.
+		// That is deliberate: it is the same shape a one-image gallery already has
+		// (advance wraps to the same index and re-renders), and the honest answer
+		// to "is there something to show?" here is yes. It costs almost nothing,
+		// because the page on the screen is the first one iv.pages keeps.
+		if nv.queueIndex < 0 {
 			return false
 		}
 		// 🔴 THE ENTRY ON THE DISPLAY CAN HAVE LEFT THE GALLERY TOO — a rescan
@@ -1142,16 +1217,16 @@ func (iv *ImageViewer) advanceQueueLocked(delta int) bool {
 		// asserts skipped == 1 through this path. It is written into the W5 §4.2
 		// notes for the same reason: a client that treats a rising skip count as
 		// "the collection is playing forward" would be wrong.
-		if iv.landQueueLocked(iv.queueIndex, step) {
+		if nv.landQueueLocked(nv.queueIndex, step) {
 			return true
 		}
-		ahead, ok := iv.scanQueueForwardLocked(iv.queueIndex + 1)
+		ahead, ok := nv.scanQueueForwardLocked(nv.queueIndex + 1)
 		if !ok {
 			return false
 		}
-		return iv.landQueueLocked(ahead, step)
+		return nv.landQueueLocked(ahead, step)
 	}
-	return iv.landQueueLocked(at, step)
+	return nv.landQueueLocked(at, step)
 }
 
 // scanQueueForwardLocked returns the first playable entry at or after from,
@@ -1174,20 +1249,20 @@ func (iv *ImageViewer) advanceQueueLocked(delta int) bool {
 // it would grow without bound on a Pi that rescans. Setting this to i instead of
 // i+1 on the landing branch survived a fully green 447-test suite until
 // TestARescanThatRemovesAPlayedPageDoesNotCountItTwice existed.
-func (iv *ImageViewer) scanQueueForwardLocked(from int) (int, bool) {
+func (nv *navState) scanQueueForwardLocked(from int) (int, bool) {
 	if from < 0 {
 		from = 0
 	}
-	for i := from; i < len(iv.queue); i++ {
-		if _, ok := iv.indexOfKeyLocked(iv.queue[i]); ok {
-			if i+1 > iv.queueScanned {
-				iv.queueScanned = i + 1
+	for i := from; i < len(nv.queue); i++ {
+		if _, ok := nv.indexOfKeyLocked(nv.queue[i]); ok {
+			if i+1 > nv.queueScanned {
+				nv.queueScanned = i + 1
 			}
 			return i, true
 		}
-		if i >= iv.queueScanned {
-			iv.queueSkipped++
-			iv.queueScanned = i + 1
+		if i >= nv.queueScanned {
+			nv.queueSkipped++
+			nv.queueScanned = i + 1
 		}
 	}
 	return 0, false
@@ -1197,12 +1272,12 @@ func (iv *ImageViewer) scanQueueForwardLocked(from int) (int, bool) {
 // It counts NOTHING: every index it can reach is below the cursor and has
 // therefore already been looked up by a forward scan. The caller must hold the
 // write lock.
-func (iv *ImageViewer) scanQueueBackwardLocked(from int) (int, bool) {
-	if from >= len(iv.queue) {
-		from = len(iv.queue) - 1
+func (nv *navState) scanQueueBackwardLocked(from int) (int, bool) {
+	if from >= len(nv.queue) {
+		from = len(nv.queue) - 1
 	}
 	for i := from; i >= 0; i-- {
-		if _, ok := iv.indexOfKeyLocked(iv.queue[i]); ok {
+		if _, ok := nv.indexOfKeyLocked(nv.queue[i]); ok {
 			return i, true
 		}
 	}
@@ -1233,26 +1308,26 @@ func (iv *ImageViewer) scanQueueBackwardLocked(from int) (int, bool) {
 // cursor moves — and pairKeys reads it rather than recomputing one. Two
 // independently-derived answers to "what is on the right?" is the divergence
 // Snapshot.Keys exists to remove, one layer down.
-func (iv *ImageViewer) landQueueLocked(cursor, step int) bool {
-	if cursor < 0 || cursor >= len(iv.queue) {
+func (nv *navState) landQueueLocked(cursor, step int) bool {
+	if cursor < 0 || cursor >= len(nv.queue) {
 		return false
 	}
-	idx, ok := iv.indexOfKeyLocked(iv.queue[cursor])
+	idx, ok := nv.indexOfKeyLocked(nv.queue[cursor])
 	if !ok {
 		return false
 	}
-	iv.queueIndex = cursor
-	iv.currentIndex = idx
+	nv.queueIndex = cursor
+	nv.currentIndex = idx
 
 	tail := cursor
 	for n := 1; n < step; n++ {
-		next, ok := iv.scanQueueForwardLocked(tail + 1)
+		next, ok := nv.scanQueueForwardLocked(tail + 1)
 		if !ok {
 			break
 		}
 		tail = next
 	}
-	iv.queueTailIndex = tail
+	nv.queueTailIndex = tail
 	return true
 }
 
@@ -1265,13 +1340,9 @@ func (iv *ImageViewer) landQueueLocked(cursor, step int) bool {
 // sync.RWMutex answers with a permanent hang (see this file's rule 1), and doing
 // the lookup before the lock would resolve against a gallery a rescan can replace
 // in between — defect 3's shape.
-func (iv *ImageViewer) indexOfKeyLocked(key string) (int, bool) {
-	for i, k := range iv.images {
-		if k == key {
-			return i, true
-		}
-	}
-	return 0, false
+func (nv *navState) indexOfKeyLocked(key string) (int, bool) {
+	i, ok := nv.keyIndex[key]
+	return i, ok
 }
 
 // cancelQueue ends any running queue and returns the display to the page the
@@ -1339,11 +1410,11 @@ func (iv *ImageViewer) cancelQueue() bool {
 // ⚠ It does NOT write currentIndex back. These are read paths holding the READ
 // lock, and mutating shared state under it is a data race. currentIndex stays the
 // index the page turn recorded; what a client is TOLD is what is on the screen.
-func (iv *ImageViewer) queueLeftLocked() (int, bool) {
-	if len(iv.queue) == 0 || iv.queueIndex < 0 || iv.queueIndex >= len(iv.queue) {
+func (nv *navState) queueLeftLocked() (int, bool) {
+	if len(nv.queue) == 0 || nv.queueIndex < 0 || nv.queueIndex >= len(nv.queue) {
 		return 0, false
 	}
-	return iv.indexOfKeyLocked(iv.queue[iv.queueIndex])
+	return nv.indexOfKeyLocked(nv.queue[nv.queueIndex])
 }
 
 // queueState reports the generation, depth, 1-based position and skip count —
@@ -1363,12 +1434,12 @@ func (iv *ImageViewer) queueState() (id, length, position, skipped int) {
 }
 
 // queueStateLocked is queueState's body. The caller must already hold the lock.
-func (iv *ImageViewer) queueStateLocked() (id, length, position, skipped int) {
-	length = len(iv.queue)
-	if length > 0 && iv.queueIndex >= 0 {
-		position = iv.queueIndex + 1
+func (nv *navState) queueStateLocked() (id, length, position, skipped int) {
+	length = len(nv.queue)
+	if length > 0 && nv.queueIndex >= 0 {
+		position = nv.queueIndex + 1
 	}
-	return iv.queueSeq, length, position, iv.queueSkipped
+	return nv.queueSeq, length, position, nv.queueSkipped
 }
 
 // viewerSnapshot is one consistent read of everything GET /api/state reports.
@@ -1389,6 +1460,11 @@ type viewerSnapshot struct {
 	slideInterval    uint
 	scanning         bool
 	secondsUntilNext int
+	// Where navigation points, and the pages further turns would show. DERIVED
+	// from the index, unlike keys: see control.Snapshot.
+	target []string
+	ahead  [][]string
+	behind [][]string
 	// The play queue's generation, depth, 1-based position and skip count. They
 	// are read under the same lock as everything above, so they cannot describe a
 	// queue the viewer was not on — which is the whole reason queueID travels
@@ -1419,7 +1495,18 @@ func (iv *ImageViewer) snapshot() viewerSnapshot { return iv.snapshotAt(time.Now
 //
 // now is a parameter so the countdown's boundaries — armed, mid-flight, overdue,
 // paused — are exercisable without sleeping through a 30 s slide interval.
+//
+// target, ahead and behind are worked out AFTER the lock is released, from a copy
+// of the navigation state taken with everything else. They therefore describe the
+// same instant, and a poll never makes a page turn wait while it looks ahead.
 func (iv *ImageViewer) snapshotAt(now time.Time) viewerSnapshot {
+	s, nav := iv.readStateAt(now)
+	s.target, s.ahead, s.behind = nav.lookAround(s.viewMode, reportedAhead, reportedBehind)
+	return s
+}
+
+// readStateAt is the locked half of snapshotAt.
+func (iv *ImageViewer) readStateAt(now time.Time) (viewerSnapshot, navState) {
 	iv.mutex.RLock()
 	defer iv.mutex.RUnlock()
 
@@ -1460,5 +1547,5 @@ func (iv *ImageViewer) snapshotAt(now time.Time) viewerSnapshot {
 		// of two reads a later edit could separate.
 		s.secondsUntilNext = countdownFrom(iv.nextAdvanceAt.Sub(now), s.slideInterval)
 	}
-	return s
+	return s, iv.navState
 }

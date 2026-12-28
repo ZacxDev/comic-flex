@@ -252,8 +252,8 @@ func accepted(w http.ResponseWriter) {
 // enqueue is the ONE place an R1 mutation endpoint replies, so the 202/503
 // decision cannot drift between the handlers that make it.
 //
-// 🔴 Enqueue can REFUSE. The GTK main loop drains at up to 30 s per image
-// (updateSingleImage sits on an S3 GET) while a client can POST as fast as the
+// 🔴 Enqueue can REFUSE. The GTK main loop stops draining while a view-mode
+// switch sits in xrandr, while a client can POST as fast as the
 // Pi will accept connections, and every accepted closure costs a permanent
 // gotk3 callback-registry entry. An unbounded queue therefore grows without
 // limit under a caller that is merely impatient. A refusal is a 503 with
@@ -434,8 +434,8 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 //
 // — is the bug this endpoint replaces, moved one hop closer to the state. The
 // read and the write are two lock acquisitions with an unbounded gap between
-// them (the closure sits behind up to maxQueuedMutations page turns, each of
-// which can hold the GTK loop for 30 s on an S3 GET), and in that gap the `p`
+// them (the closure sits behind up to maxQueuedMutations others, and a view-mode
+// switch among them holds the GTK loop in xrandr), and in that gap the `p`
 // keypress on the Pi, a queued POST /api/pause, or a second toggle can move the
 // flag. The absolute value written then derives from a state that no longer
 // exists: the user's tap does nothing, or silently undoes someone else's.
@@ -449,8 +449,8 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 // 🔴 WHAT THE CALLER IS TOLD, and why it is not the resulting state. This
 // answers 202 {"accepted":true}, exactly like every other enqueued mutation
 // (grep `s.enqueue(` in this file — a number here has drifted twice already). The state the flip lands on is not knowable here without waiting
-// for the closure to run, and waiting is forbidden — the loop drains at up to
-// 30 s per image. Putting a predicted `"paused": !observed` in the body would be
+// for the closure to run, and waiting is forbidden — it may be behind a backlog.
+// Putting a predicted `"paused": !observed` in the body would be
 // the same lie as a 202 for work that was never queued: it is a guess made from
 // a read taken before the flip, and the guard above exists precisely because
 // that read can be stale. A caller that needs the landed state polls

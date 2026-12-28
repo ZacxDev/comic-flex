@@ -22,11 +22,9 @@ import (
 // faithful the test says so instead of quietly passing.
 
 func newTestViewer(images ...string) *ImageViewer {
-	return &ImageViewer{
-		images: images,
-		mutex:  &sync.RWMutex{},
-		config: &Config{},
-	}
+	iv := newViewerState(&Config{}, nil)
+	iv.setImages(images)
+	return iv
 }
 
 // ---------------------------------------------------------------------------

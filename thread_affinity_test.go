@@ -262,6 +262,11 @@ func TestNothingOffTheGTKThreadCanReachAWidget(t *testing.T) {
 		"gtkViewer.Snapshot", // R2 read, on the handler goroutine
 		"gtkViewer.Resolve",  // R2 read, on the handler goroutine
 		"gtkViewer.Enqueue",  // the bridge itself; the closure it schedules may render
+		// Page loads, foreground and preload, on iv.pages' own goroutines. Listed by
+		// hand because they are called from internal/lookahead, which this graph
+		// does not read.
+		"ImageViewer.loadPage",
+		"ImageViewer.loadTwoUp",
 	}
 	for _, name := range offThread {
 		if _, ok := g.funcs[name]; !ok {

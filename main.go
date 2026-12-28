@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ZacxDev/comic-flex/internal/layout"
+	"github.com/ZacxDev/comic-flex/internal/lookahead"
 	"github.com/gotk3/gotk3/gdk"
 	"github.com/gotk3/gotk3/glib"
 	"github.com/gotk3/gotk3/gtk"
@@ -93,7 +94,10 @@ type Config struct {
 // ImageStore abstracts image storage backend
 type ImageStore interface {
 	ListImages() ([]string, error)
-	LoadImage(key string) (*gdk.Pixbuf, error)
+	// LoadImage fetches and decodes one image. It is called off the GTK thread,
+	// and returns early with an error when ctx is cancelled because the display
+	// has moved on.
+	LoadImage(ctx context.Context, key string) (*gdk.Pixbuf, error)
 }
 
 // FileSystemStore implements ImageStore for local filesystem
@@ -122,7 +126,10 @@ func (fs *FileSystemStore) ListImages() ([]string, error) {
 	return images, err
 }
 
-func (fs *FileSystemStore) LoadImage(path string) (*gdk.Pixbuf, error) {
+func (fs *FileSystemStore) LoadImage(ctx context.Context, path string) (*gdk.Pixbuf, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return gdk.PixbufNewFromFile(path)
 }
 
@@ -283,8 +290,12 @@ func (s *S3Store) collectImageKeys(objectCh <-chan minio.ObjectInfo) ([]string, 
 	return images, nil
 }
 
-func (s *S3Store) LoadImage(key string) (*gdk.Pixbuf, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// decodeChunk is how much of an encoded image is decoded between checks for
+// cancellation.
+const decodeChunk = 64 << 10
+
+func (s *S3Store) LoadImage(ctx context.Context, key string) (*gdk.Pixbuf, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	obj, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
@@ -305,9 +316,19 @@ func (s *S3Store) LoadImage(key string) (*gdk.Pixbuf, error) {
 		return nil, fmt.Errorf("failed to create pixbuf loader: %w", err)
 	}
 
-	if _, err := loader.Write(data); err != nil {
-		loader.Close()
-		return nil, fmt.Errorf("failed to write to pixbuf loader: %w", err)
+	// The decode happens inside Write, so writing in pieces is what lets a page
+	// the operator has already passed stop decoding part-way.
+	for rest := data; len(rest) > 0; {
+		if err := ctx.Err(); err != nil {
+			loader.Close()
+			return nil, err
+		}
+		n := min(len(rest), decodeChunk)
+		if _, err := loader.Write(rest[:n]); err != nil {
+			loader.Close()
+			return nil, fmt.Errorf("failed to write to pixbuf loader: %w", err)
+		}
+		rest = rest[n:]
 	}
 
 	if err := loader.Close(); err != nil {
@@ -315,6 +336,9 @@ func (s *S3Store) LoadImage(key string) (*gdk.Pixbuf, error) {
 	}
 
 	pixbuf, err := loader.GetPixbuf()
+	// GetPixbuf takes its reference only after the C call returns. Without this
+	// a collection in between could free the loader, and the pixbuf with it.
+	runtime.KeepAlive(loader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get pixbuf: %w", err)
 	}
@@ -339,86 +363,27 @@ func NewImageStore(config *Config) (ImageStore, error) {
 	}
 }
 
-type ImageViewer struct {
-	store        ImageStore
-	images       []string
+// navState is everything that decides which page is selected: the gallery, the
+// position in it, and the play queue that may be interrupting it.
+//
+// It is its own type so that ONE copy of the navigation rules serves both a real
+// page turn and the question "what would the next few turns show?". advance()
+// steps the viewer's own navState; GET /api/state and the preloader copy it and
+// step the COPY (see navState.turns in state.go).
+//
+// 🔴 That is only sound because a struct copy is a complete copy. images,
+// keyIndex and queue are shared by the copies and are therefore REPLACED, never
+// written in place, once they are stored here. Appending to queue or assigning
+// images[i] would let a look-ahead, which runs after the lock is released, race
+// with it.
+type navState struct {
+	images []string
+	// keyIndex maps an object key to its first position in images. It is built
+	// with images, in setImages, and exists because the control API is polled
+	// every few seconds and each look-ahead resolves queued keys: scanning a
+	// 7,500-image gallery once per queued key would hold up every poll.
+	keyIndex     map[string]int
 	currentIndex int
-	mutex        *sync.RWMutex
-	window       *gtk.Window
-	image        *gtk.Image
-	config       *Config
-	timeoutID    glib.SourceHandle
-	paused       bool
-	viewMode     ViewMode
-	// scansInFlight counts the SCANS outstanding — each one a bucket listing plus
-	// the display callback it schedules, which is why the slot is released inside
-	// that callback and not when the listing returns. Non-zero is what lets
-	// GET /api/state tell "not yet scanned" (total 0, indexing) apart from
-	// "scanned and empty" (total 0, no comics); note that it also stays non-zero
-	// AFTER total is populated, until the callback runs. It is a COUNT and not a
-	// flag because scans overlap — see tryBeginScan in state.go. Guarded by mutex
-	// like the rest.
-	scansInFlight int
-	// queuedMutations counts control-API closures handed to the GTK main loop
-	// and not yet run. Guarded by mutex like the rest; see maxQueuedMutations.
-	queuedMutations int
-	// scanRefusals, queueRefusals and admissionRefusals coalesce the log lines the
-	// THREE admission points write when they refuse — the concurrent-scan bound,
-	// the GTK command queue cap, and internal/control's gallery-not-yet-indexed
-	// gate on POST /api/queue, which is decided in that package and reported back
-	// through the RefuseLog callback startControlAPI installs. They carry their
-	// OWN mutex (see refusalLog in state.go) and are deliberately not guarded by
-	// iv.mutex: a refusal must not contend for the lock every render takes.
-	scanRefusals      refusalLog
-	queueRefusals     refusalLog
-	admissionRefusals refusalLog
-	// displayUnknown coalesces the line displaySize writes when GDK cannot tell
-	// us the monitor geometry. Same reason and same mechanism as the two above:
-	// it is reached from every render, so it must not be one line per call.
-	displayUnknown refusalLog
-	// lastLayoutW/H is the box the last COMPLETED render scaled into. It is what
-	// makes the configure-event relayout idempotent: the geometry a rotation
-	// produces arrives as a burst of events, and only a box that differs from
-	// this one is worth a fresh 30 s image load. Zero means "nothing rendered
-	// yet", which correctly compares unequal to any real box.
-	lastLayoutBox layout.Box
-	// relayoutPending is the single-slot bound on relayout closures queued on the
-	// GTK main loop. See beginRelayout, and maxQueuedMutations for why a new
-	// scheduler onto that loop has to declare its bound.
-	relayoutPending bool
-	// displayedKeys is what the last COMPLETED render put on the screen, left to
-	// right — one key in either single view, two in the two-up view, one in the
-	// two-up view when both halves are the same position. It is written by the
-	// render paths AFTER SetFromPixbuf, for exactly the reason lastLayoutBox is:
-	// a render that bailed out must leave the previous frame's answer standing,
-	// because that frame is still lit.
-	//
-	// 🔴 It is what GET /api/state's `keys` reports, and it exists so that a
-	// consumer never has to DERIVE the second two-up key from currentIndex. It
-	// cannot: the gallery is shuffled per process (is_random_order), so the
-	// client's ordering is not this one. Guarded by mutex like the rest.
-	displayedKeys []string
-	// nextAdvanceAt is when the armed slide timer will next fire, in Go's
-	// monotonic clock. It is written by the SAME call that stores timeoutID
-	// (swapTimeout), from the SAME interval that arms the GLib source, so the
-	// countdown GET /api/state reports cannot drift away from the timer that
-	// drives it. Zero means nothing is armed. Guarded by mutex like the rest.
-	nextAdvanceAt time.Time
-	// armTimer is startSlideshow's own startTimer closure, kept so that
-	// POST /api/interval can run it AGAIN — retiring the pending GLib source and
-	// arming a fresh one at the new interval — instead of leaving the display
-	// waiting out the OLD interval and the countdown frozen against it.
-	//
-	// 🔴 It is a handle on the SINGLE arming site, not a second one. Everything
-	// seconds_until_next's honesty rests on — one interval read feeding both the
-	// GLib source and the deadline, one atomic swapTimeout writing the handle and
-	// the deadline together — lives in that closure, so the re-arm inherits it by
-	// construction. A field holding a "arm a timer" convenience written anywhere
-	// else would be the two-clocks defect wearing a struct field.
-	//
-	// The FIELD is guarded by mutex like the rest; what it points at must run on
-	// the GTK main loop. See setArmTimer and rearmSlideTimer in state.go.
-	armTimer func()
 	// queue is the play queue: an ordered list of object keys POST /api/queue
 	// asked for, to be shown BEFORE the shuffled gallery resumes. Empty means no
 	// queue is running. Guarded by mutex like the rest.
@@ -490,6 +455,91 @@ type ImageViewer struct {
 	// it as `boot_id`, and being per-process it also restates decision D2 on the
 	// wire: a Pi that restarted is back at 0.
 	queueSeq int
+}
+
+type ImageViewer struct {
+	store ImageStore
+	// navState is guarded by mutex. Embedded, so its fields read as the viewer's.
+	navState
+	mutex     *sync.RWMutex
+	window    *gtk.Window
+	image     *gtk.Image
+	config    *Config
+	timeoutID glib.SourceHandle
+	paused    bool
+	viewMode  ViewMode
+	// scansInFlight counts the SCANS outstanding — each one a bucket listing plus
+	// the display callback it schedules, which is why the slot is released inside
+	// that callback and not when the listing returns. Non-zero is what lets
+	// GET /api/state tell "not yet scanned" (total 0, indexing) apart from
+	// "scanned and empty" (total 0, no comics); note that it also stays non-zero
+	// AFTER total is populated, until the callback runs. It is a COUNT and not a
+	// flag because scans overlap — see tryBeginScan in state.go. Guarded by mutex
+	// like the rest.
+	scansInFlight int
+	// queuedMutations counts control-API closures handed to the GTK main loop
+	// and not yet run. Guarded by mutex like the rest; see maxQueuedMutations.
+	queuedMutations int
+	// scanRefusals, queueRefusals and admissionRefusals coalesce the log lines the
+	// THREE admission points write when they refuse — the concurrent-scan bound,
+	// the GTK command queue cap, and internal/control's gallery-not-yet-indexed
+	// gate on POST /api/queue, which is decided in that package and reported back
+	// through the RefuseLog callback startControlAPI installs. They carry their
+	// OWN mutex (see refusalLog in state.go) and are deliberately not guarded by
+	// iv.mutex: a refusal must not contend for the lock every render takes.
+	scanRefusals      refusalLog
+	queueRefusals     refusalLog
+	admissionRefusals refusalLog
+	// displayUnknown coalesces the line displaySize writes when GDK cannot tell
+	// us the monitor geometry. Same reason and same mechanism as the two above:
+	// it is reached from every render, so it must not be one line per call.
+	displayUnknown refusalLog
+	// lastLayoutBox is the box the last COMPLETED render scaled into. It is what
+	// makes the configure-event relayout idempotent: the geometry a rotation
+	// produces arrives as a burst of events, and only a box that differs from
+	// this one is worth a fresh image load, which can take 30 s. Zero means "nothing rendered
+	// yet", which correctly compares unequal to any real box.
+	lastLayoutBox layout.Box
+	// relayoutPending is the single-slot bound on relayout closures queued on the
+	// GTK main loop. See beginRelayout, and maxQueuedMutations for why a new
+	// scheduler onto that loop has to declare its bound.
+	relayoutPending bool
+	// displayedKeys is what the last COMPLETED render put on the screen, left to
+	// right — one key in either single view, two in the two-up view, one in the
+	// two-up view when both halves are the same position. It is written by the
+	// render paths AFTER SetFromPixbuf, for exactly the reason lastLayoutBox is:
+	// a render that bailed out must leave the previous frame's answer standing,
+	// because that frame is still lit.
+	//
+	// 🔴 It is what GET /api/state's `keys` reports, and it exists so that a
+	// consumer never has to DERIVE the second two-up key from currentIndex. It
+	// cannot: the gallery is shuffled per process (is_random_order), so the
+	// client's ordering is not this one. Guarded by mutex like the rest.
+	displayedKeys []string
+	// nextAdvanceAt is when the armed slide timer will next fire, in Go's
+	// monotonic clock. It is written by the SAME call that stores timeoutID
+	// (swapTimeout), from the SAME interval that arms the GLib source, so the
+	// countdown GET /api/state reports cannot drift away from the timer that
+	// drives it. Zero means nothing is armed. Guarded by mutex like the rest.
+	nextAdvanceAt time.Time
+	// armTimer is startSlideshow's own startTimer closure, kept so that
+	// POST /api/interval can run it AGAIN — retiring the pending GLib source and
+	// arming a fresh one at the new interval — instead of leaving the display
+	// waiting out the OLD interval and the countdown frozen against it.
+	//
+	// 🔴 It is a handle on the SINGLE arming site, not a second one. Everything
+	// seconds_until_next's honesty rests on — one interval read feeding both the
+	// GLib source and the deadline, one atomic swapTimeout writing the handle and
+	// the deadline together — lives in that closure, so the re-arm inherits it by
+	// construction. A field holding a "arm a timer" convenience written anywhere
+	// else would be the two-clocks defect wearing a struct field.
+	//
+	// The FIELD is guarded by mutex like the rest; what it points at must run on
+	// the GTK main loop. See setArmTimer and rearmSlideTimer in state.go.
+	armTimer func()
+	// pages loads and caches finished pages, and decides which one is drawn. It
+	// has its own lock and is never called with mutex held. See lookahead.go.
+	pages *lookahead.Pages[pageSpec, *gdk.Pixbuf]
 }
 
 // injectedVersion is set at link time by a release build:
@@ -694,14 +744,22 @@ func NewImageViewer(config *Config, store ImageStore) (*ImageViewer, error) {
 		return nil, err
 	}
 
-	return &ImageViewer{
+	iv := newViewerState(config, store)
+	iv.window = win
+	iv.image = img
+	return iv, nil
+}
+
+// newViewerState builds a viewer without its widgets, which is all a test that
+// has no display can use.
+func newViewerState(config *Config, store ImageStore) *ImageViewer {
+	iv := &ImageViewer{
 		store:  store,
-		images: make([]string, 0),
 		mutex:  &sync.RWMutex{},
-		window: win,
-		image:  img,
 		config: config,
-	}, nil
+	}
+	iv.pages = newPages(iv)
+	return iv
 }
 
 // scanImagesAsync starts a bucket listing in the background and reports whether
@@ -736,8 +794,9 @@ func (iv *ImageViewer) scanImagesAsync() bool {
 //	admitted=40 refused=0 queueDepth=0 -> 40 scan-completion closures
 //	outstanding on the GTK main context at once
 //
-// Each of those closures re-enters onScanComplete -> updateImage -> LoadImage,
-// so N rescans bought N serialized 30 s image loads and N gotk3
+// Each of those closures re-enters onScanComplete -> updateImage. At the time
+// updateImage loaded on the GTK thread, so N rescans bought N serialized 30 s
+// image loads (a later one now replaces an earlier one) and N gotk3
 // callback-registry entries — exactly the growth maxQueuedMutations exists to
 // prevent, on the one endpoint that was supposed to be bounded by
 // maxConcurrentScans. Releasing in the closure makes maxConcurrentScans bound
@@ -809,142 +868,81 @@ func (iv *ImageViewer) scanImagesAsyncVia(schedule func(func())) bool {
 		// true only because the slot is released BELOW, when this closure runs.
 		schedule(func() {
 			defer release()
+			// A rescan is how an operator picks up a replaced image, so nothing
+			// prepared before it may be shown after it.
+			iv.pages.Flush()
 			iv.onScanComplete(iv.updateImage)
+			// The gallery was reshuffled, so the pages either side of the selected
+			// one changed even when the selection itself is not redrawn.
+			iv.refreshPreloads()
 		})
 	}()
 	return true
 }
 
-func (iv *ImageViewer) updateImage() {
+// updateImage puts the selected page on the display. It must run on the GTK main
+// thread and it does not wait: a page that is already prepared is drawn before it
+// returns, any other is loaded in the background and drawn when it is ready.
+//
+// 🔴 Callers move the index FIRST and then call this, once per page turn, and that
+// is what coalesces a held D-pad. Each call replaces the one before it, so a page
+// that was passed before it finished loading is abandoned and never drawn. It
+// used to load on the GTK thread, which had the opposite effect: presses queued
+// up behind the load, and every page in between was loaded and shown in turn.
+func (iv *ImageViewer) updateImage() { iv.updateImageThen(func() {}) }
+
+// updateImageThen is updateImage with a callback for when the render is over:
+// drawn, failed, or replaced by a newer one. settled runs exactly once, on the
+// GTK thread, possibly before this returns.
+func (iv *ImageViewer) updateImageThen(settled func()) {
 	switch iv.getViewMode() {
-	case ViewLandscapeSingle, ViewPortraitSingle:
-		iv.updateSingleImage()
 	case ViewLandscapeTwo:
-		iv.updateTwoImages()
+		iv.updateTwoImages(settled)
+	default:
+		iv.updateSingleImage(settled)
 	}
 }
 
-func (iv *ImageViewer) updateSingleImage() {
+func (iv *ImageViewer) updateSingleImage(settled func()) {
 	idx, imageKey, ok := iv.currentKey()
 	if !ok {
+		settled()
 		return
 	}
 
-	log.Printf("Loading image %d: %s", idx, imageKey)
-	pixbuf, err := iv.store.LoadImage(imageKey)
-	if err != nil {
-		log.Printf("Unable to load image: %v", err)
-		return
-	}
-
+	log.Printf("Turning to image %d: %s", idx, imageKey)
 	box := iv.layoutBox()
-
-	scaledPixbuf, err := scaleToFit(pixbuf, box.W, box.H)
-	if err != nil {
-		log.Printf("Unable to scale pixbuf: %v", err)
-		return
-	}
-
-	iv.image.SetFromPixbuf(scaledPixbuf)
-	// Recorded only after the pixbuf is actually on the widget, so that a render
-	// which bailed out above is retried by the next geometry change rather than
-	// being remembered as done. noteDisplayed is here for the same reason and
-	// must stay here: a render that returned early above left the PREVIOUS comic
-	// on the screen, and that is what GET /api/state must keep reporting.
-	iv.noteLayoutBox(box)
-	iv.noteDisplayed([]string{imageKey})
-	runtime.GC()
+	page := pageSpec{left: imageKey, box: box}
+	iv.showPage(page, settled, func(pixbuf *gdk.Pixbuf) {
+		iv.image.SetFromPixbuf(pixbuf)
+		// Recorded only after the pixbuf is actually on the widget, so that a render
+		// which failed is retried by the next geometry change rather than being
+		// remembered as done. noteDisplayed is here for the same reason and must
+		// stay here: a render that never got this far left the PREVIOUS comic on the
+		// screen, and that is what GET /api/state must keep reporting.
+		iv.noteLayoutBox(box)
+		iv.noteDisplayed([]string{imageKey})
+	})
 }
 
-func (iv *ImageViewer) updateTwoImages() {
+func (iv *ImageViewer) updateTwoImages(settled func()) {
 	idx, leftKey, rightIdx, rightKey, ok := iv.pairKeys()
 	if !ok {
+		settled()
 		return
 	}
 
-	log.Printf("Loading two images: %d (%s) and %d (%s)", idx, leftKey, rightIdx, rightKey)
-
-	// Load both images in parallel
-	var leftPb, rightPb *gdk.Pixbuf
-	var leftErr, rightErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		leftPb, leftErr = iv.store.LoadImage(leftKey)
-	}()
-	go func() {
-		defer wg.Done()
-		rightPb, rightErr = iv.store.LoadImage(rightKey)
-	}()
-	wg.Wait()
-
-	if leftErr != nil {
-		log.Printf("Unable to load left image: %v", leftErr)
-		return
-	}
-	if rightErr != nil {
-		log.Printf("Unable to load right image: %v", rightErr)
-		return
-	}
-
-	// Layout: [margin][left image][gap][right image][margin], each image centred
-	// vertically in the canvas. All of that arithmetic is layout.TwoUp now, so it
-	// is testable without a display — and so this path and updateSingleImage read
-	// the SAME box from the SAME place.
+	log.Printf("Turning to two images: %d (%s) and %d (%s)", idx, leftKey, rightIdx, rightKey)
 	box := iv.layoutBox()
-	plan := layout.TwoUp(box, leftPb.GetWidth(), leftPb.GetHeight(), rightPb.GetWidth(), rightPb.GetHeight())
-
-	// A box too narrow to hold two images either side of the gap leaves a
-	// non-positive scale target. ScaleSimple does return an error for that, but
-	// only after gdk_pixbuf emits a g_return_val_if_fail critical, so say it
-	// plainly here instead.
-	if plan.Left.ScaleW < 1 || plan.Left.ScaleH < 1 || plan.Right.ScaleW < 1 || plan.Right.ScaleH < 1 {
-		log.Printf("Unable to lay two images out in a %dx%d box", box.W, box.H)
-		return
-	}
-
-	// Scale both images to fit within their allocated space.
-	// Never crop - always scale to fit entirely within bounds.
-	leftScaled, err := leftPb.ScaleSimple(plan.Left.ScaleW, plan.Left.ScaleH, gdk.INTERP_BILINEAR)
-	if err != nil {
-		log.Printf("Unable to scale left image: %v", err)
-		return
-	}
-	rightScaled, err := rightPb.ScaleSimple(plan.Right.ScaleW, plan.Right.ScaleH, gdk.INTERP_BILINEAR)
-	if err != nil {
-		log.Printf("Unable to scale right image: %v", err)
-		return
-	}
-
-	// Create black canvas
-	canvas, err := gdk.PixbufNew(gdk.COLORSPACE_RGB, true, 8, plan.CanvasW, plan.CanvasH)
-	if err != nil {
-		log.Printf("Unable to create canvas: %v", err)
-		return
-	}
-	canvas.Fill(0x000000FF)
-
-	// Composite images onto canvas with bounds checking.
-	// dest_x/y: where to start writing in dest
-	// dest_width/height: how many pixels to write (clamped to canvas bounds)
-	// offset_x/y: maps source (0,0) to this dest coordinate
-	if plan.Left.Visible() {
-		leftScaled.Composite(canvas, plan.Left.X, plan.Left.Y, plan.Left.DestW, plan.Left.DestH,
-			float64(plan.Left.X), float64(plan.Left.Y), 1.0, 1.0, gdk.INTERP_BILINEAR, 255)
-	}
-	if plan.Right.Visible() {
-		rightScaled.Composite(canvas, plan.Right.X, plan.Right.Y, plan.Right.DestW, plan.Right.DestH,
-			float64(plan.Right.X), float64(plan.Right.Y), 1.0, 1.0, gdk.INTERP_BILINEAR, 255)
-	}
-
-	iv.image.SetFromPixbuf(canvas)
-	iv.noteLayoutBox(box)
-	// The keys THIS render loaded and composited, from the same pairKeys read the
-	// loads above used — not a fresh look at currentIndex, which a queued page
-	// turn may already have moved while the two S3 GETs were in flight.
-	iv.noteDisplayed(displayedPair(idx, leftKey, rightIdx, rightKey))
-	runtime.GC()
+	page := pageSpec{two: true, left: leftKey, right: rightKey, box: box}
+	iv.showPage(page, settled, func(canvas *gdk.Pixbuf) {
+		iv.image.SetFromPixbuf(canvas)
+		iv.noteLayoutBox(box)
+		// The keys THIS render loaded and composited, from the same pairKeys read
+		// that named the page — not a fresh look at currentIndex, which a later page
+		// turn may already have moved while the two S3 GETs were in flight.
+		iv.noteDisplayed(displayedPair(idx, leftKey, rightIdx, rightKey))
+	})
 }
 
 // scaleToFit scales a pixbuf to the largest size that fits the box, preserving
@@ -1092,6 +1090,9 @@ func (iv *ImageViewer) noteDisplayUnknown(reason string) {
 // frame latch permanently. See layout.SelectBox for the measurement and the
 // rule. Both reads happen here, on the GTK thread, and neither takes iv.mutex.
 func (iv *ImageViewer) layoutBox() layout.Box {
+	if iv.window == nil {
+		return layout.Box{} // newViewerState: no widgets, so no geometry
+	}
 	displayW, displayH := iv.displaySize()
 	windowW, windowH := iv.window.GetSize()
 	return layout.SelectBox(displayW, displayH, windowW, windowH)
@@ -1110,15 +1111,17 @@ func (iv *ImageViewer) layoutBox() layout.Box {
 // nothing ever recomputed when the real geometry finally arrived.
 //
 // It must NOT run the render inline. configure-event is emitted during size
-// allocation, and updateImage can block for up to 30 s in an S3 GET; doing that
-// inside GTK's own layout pass is a reentrancy hazard as well as a freeze. So
+// allocation, and updateImage draws straight away when the page is ready;
+// changing the widget inside GTK's own layout pass is a reentrancy hazard. So
 // the work goes onto the main loop via the program's single glib.IdleAdd site.
 //
 // 🔴 It is bounded by ONE outstanding relayout, not by maxQueuedMutations — see
 // beginRelayout in state.go. A rotation emits a burst of configure events and
-// each one would otherwise queue another 30 s image load. The slot is released
-// from INSIDE the closure, for the reason scanImagesAsyncVia spells out: a bound
-// released when the work is merely SCHEDULED bounds nothing.
+// each one would otherwise queue another closure. The slot is released from
+// INSIDE the closure, for the reason scanImagesAsyncVia spells out: a bound
+// released when the work is merely SCHEDULED bounds nothing. It does not cover the
+// image load the closure starts; iv.pages allows only one of those anyway, and
+// joins a second request for the same page and box.
 //
 // schedule is idleOnce in production, and a parameter for the same reason
 // enqueueBounded takes one — so both the coalescing and the release are
@@ -1152,8 +1155,11 @@ func (iv *ImageViewer) scheduleRelayoutVia(schedule func(func()), readBox func()
 	return true
 }
 
-func (iv *ImageViewer) stepSize() int {
-	if iv.getViewMode() == ViewLandscapeTwo {
+func (iv *ImageViewer) stepSize() int { return pageStep(iv.getViewMode()) }
+
+// pageStep is how many images one page turn moves by in the given view mode.
+func pageStep(mode ViewMode) int {
+	if mode == ViewLandscapeTwo {
 		return 2
 	}
 	return 1
@@ -1403,11 +1409,18 @@ func (iv *ImageViewer) setupUI() error {
 
 func (iv *ImageViewer) startSlideshow() {
 	var startTimer func()
+	// armed is the source startTimer last armed; spent is the one whose callback
+	// has run, which GLib destroys by itself when that callback returns false. Both
+	// belong to the GTK thread.
+	var armed, spent glib.SourceHandle
 	startTimer = func() {
 		// Retire the previous source before arming the next, as before. Taking
 		// the handle out of the struct first means the GLib call that retires
 		// it runs with no lock held.
-		if previous := iv.swapTimeout(0, time.Time{}); previous != 0 {
+		//
+		// A spent source is skipped: by the time a slow page has loaded, GLib has
+		// already destroyed it, and removing it again logs a critical.
+		if previous := iv.swapTimeout(0, time.Time{}); previous != 0 && previous != spent {
 			glib.SourceRemove(previous)
 		}
 
@@ -1424,15 +1437,22 @@ func (iv *ImageViewer) startSlideshow() {
 		// starts counting from, and the two must not be separated by a cgo call.
 		interval := iv.slideInterval()
 		firesAt := time.Now().Add(time.Duration(interval) * time.Second)
-		iv.swapTimeout(glib.TimeoutAdd(interval*1000, func() bool {
-			if !iv.isPaused() {
-				if iv.advance(iv.stepSize()) {
-					iv.updateImage()
-				}
+		armed = glib.TimeoutAdd(interval*1000, func() bool {
+			spent = armed
+			// 🔴 The next slide is timed from when this one's render is OVER, not
+			// from this tick. The page is loaded in the background, so re-arming
+			// here would let an interval shorter than a load (POST /api/interval
+			// allows 1 s) replace every page before it was drawn, and the display
+			// would never change. It also gives each page its whole interval on the
+			// glass. Until then the deadline is in the past and the countdown is 0.
+			if !iv.isPaused() && iv.advance(iv.stepSize()) {
+				iv.updateImageThen(startTimer)
+			} else {
+				startTimer()
 			}
-			startTimer()
 			return false
-		}), firesAt)
+		})
+		iv.swapTimeout(armed, firesAt)
 	}
 	// Publish the arming closure BEFORE the first arm, so there is no window in
 	// which a timer is armed and nothing can re-arm it. (main() calls this before
@@ -1464,7 +1484,7 @@ func (iv *ImageViewer) startSlideshow() {
 // force an exit. Reading once and returning leaves signal.Notify still delivering
 // into a channel nobody reads, so every later SIGINT/SIGTERM is buffered and
 // dropped. That matters exactly when the graceful quit does NOT complete — the
-// GTK loop still inside a 30 s S3 GET, or wedged — because the operator's second
+// GTK loop is wedged, or stuck in xrandr — because the operator's second
 // Ctrl-C or second `kill` is then the only thing short of SIGKILL that stops it.
 // Under systemd it changes nothing about the normal stop; under a human at a
 // terminal it is the difference between "press it again" and "find the PID".
@@ -1482,7 +1502,7 @@ func installSignalHandler(sigCh <-chan os.Signal, quit func(), hardExit func(int
 				log.Printf("received %s, quitting the GTK main loop", sig)
 				// 🔴 Through scheduleQuit, NOT idleOnce — see its comment. The
 				// priority is the difference between shutting down now and
-				// shutting down after a backlog of 30 s image loads.
+				// shutting down after a backlog of page turns and rotations.
 				scheduleQuit(quit)
 				continue
 			}
@@ -1497,8 +1517,8 @@ func installSignalHandler(sigCh <-chan os.Signal, quit func(), hardExit func(int
 //
 // 🔴 idleOnce would be wrong here, and silently so. It schedules at
 // G_PRIORITY_DEFAULT_IDLE, which is where every control-API mutation closure
-// sits — and updateSingleImage inside one of those can block for up to 30 s on
-// an S3 GET. A quit queued behind a backlog of them waits for all of them.
+// sits. Image loads no longer run inside those, but a view-mode switch still
+// blocks in xrandr. A quit queued behind a backlog of them waits for all of them.
 // PRIORITY_HIGH jumps that queue, so shutdown waits only for the closure that
 // is already RUNNING.
 //
@@ -1510,6 +1530,8 @@ func installSignalHandler(sigCh <-chan os.Signal, quit func(), hardExit func(int
 func scheduleQuit(quit func()) { idleHigh(quit) }
 
 func main() {
+	returnImageMemory()
+
 	// 🔴 The relative literal is load-bearing: the systemd unit's
 	// WorkingDirectory=/home/zach/comic-flex is what makes it resolve. Do not
 	// "clean this up" into an absolute path without changing the unit too.
